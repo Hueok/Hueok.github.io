@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ELF Dynamic Linking &amp; Lazy Binding: Tracing PLT/GOT with gdb &mdash; Hueok</title>
+  <style>
+    body {
+      background: #ffffff;
+      color: #000000;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-size: 17px;
+      line-height: 1.65;
+      max-width: 1040px;
+      margin: 40px 48px 64px;
+      padding: 0;
+    }
+
+    h1 {
+      font-size: 1.875rem;
+      font-weight: 600;
+      margin: 0 0 8px;
+      color: #000000;
+    }
+
+    h2 {
+      font-size: 1.25rem;
+      font-weight: 600;
+      margin: 24px 0 10px;
+      color: #000000;
+    }
+
+    h3 {
+      font-size: 1.05rem;
+      font-weight: 600;
+      margin: 20px 0 8px;
+      color: #000000;
+    }
+
+    p {
+      margin: 0 0 12px;
+      color: #000000;
+    }
+
+    .links {
+      margin: 0 0 18px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      font-size: 1rem;
+      color: #000000;
+    }
+
+    a {
+      color: #000000;
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    a:hover {
+      color: #000000;
+    }
+
+    hr {
+      border: 0;
+      border-top: 1px solid #888888;
+      margin: 20px 0;
+    }
+
+    ul, ol {
+      margin: 8px 0 14px;
+      padding-left: 22px;
+    }
+
+    li {
+      margin-bottom: 9px;
+      color: #000000;
+    }
+
+    .sub {
+      color: #333333;
+      font-size: 0.95em;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      font-size: 0.88em;
+      background: #f4f4f4;
+      padding: 1px 5px;
+    }
+
+    pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      font-size: 0.88em;
+      line-height: 1.5;
+      background: #f4f4f4;
+      border: 1px solid #dddddd;
+      padding: 12px 14px;
+      margin: 12px 0 16px;
+      overflow-x: auto;
+    }
+
+    pre code {
+      font-size: inherit;
+      background: none;
+      padding: 0;
+    }
+
+    @media (max-width: 600px) {
+      body {
+        margin: 24px 18px 44px;
+      }
+    }
+  </style>
+</head>
+<body>
+
+  <nav class="links" aria-label="Navigation">
+    <a href="./">&larr; Logs</a> &middot; <a href="../">Home</a>
+  </nav>
+
+  <article>
+    <h1>ELF Dynamic Linking &amp; Lazy Binding: Tracing PLT/GOT with gdb</h1>
+    <p class="sub">2024.08.05 (Revised 2026.12) &middot; Operating Systems</p>
+
+    <hr>
+
+    <p>
+      시스템 프로그래밍을 공부할 때 동적 링킹(dynamic linking)과 <code>ld.so</code>는 대충 개념만 짚고 블랙박스로 넘어가기 쉽다. 막상 PLT와 GOT가 런타임에 어떻게 물려 돌아가는지 머릿속에 잘 안 그려져서, 이번에는 <code>readelf</code>랑 <code>gdb</code>로 첫 함수 호출부터 심볼 리졸브까지 직접 한 줄씩 따라가면서 정리해본다.
+    </p>
+
+    <h2>Code</h2>
+    <p>사용할 코드는 <code>puts()</code>함수를 두번 호출하는 간단한 동작을 한다.</p>
+    <pre><code>// Name: got.c
+// Compile: gcc -o got got.c -no-pie
+
+#include &lt;stdio.h&gt;
+
+int main() {
+  puts("This is for");
+  puts("plt and got analyze");
+}</code></pre>
+
+    <h2>puts@plt 호출</h2>
+    <pre><code>...
+0x401148&lt;main+18&gt;	call puts@plt</code></pre>
+    <p><code>main</code>함수에서 첫번째 <code>puts()</code>함수를 호출하는 부분에서 시작해보자. gdb로 step into!</p>
+
+    <h2>got테이블 호출</h2>
+    <pre><code>0x401044&lt;puts@plt+4&gt;	bnd jmp qword ptr [rip+0x2fcd]
+    | $rip+7+0x2fcd = 0x404018 &lt;puts@got[plt]&gt;
+    | 0x404018 -&gt; 0x401030</code></pre>
+    <p>jmp구문으로 바로 어딘가로 이동한다. 이동하는 메모리 주소를 확인해보면, <code>0x404018</code>로 나타난다. 이는 <code>0x401030</code>을 저장하는 메모리 주소로, <code>0x401030</code>는 나머지 <code>puts()</code>의 시작부분이다.</p>
+
+    <pre><code>0x401034	push 0 : reloc_offset
+0x401039	bnd jmp 0x401020</code></pre>
+    <ol>
+      <li>이후 스택에 0을 push하는데, 이는 <code>reloc_offset</code>이다. 우리 코드에서 <code>puts()</code>함수 하나만 사용하므로 이는 0이 된다.</li>
+      <li><code>0x401020</code>으로 이동한다.</li>
+    </ol>
+
+    <h2>push &amp;link_map</h2>
+    <pre><code>0x401020	push qword ptr [rip+0x2fe2]	// link_map 주소 push</code></pre>
+    <p><code>0x401020</code>에서는 스택에 <code>[rip+0x2fe2]</code>를 push하는데, 값을 확인해보면 <code>$rip+6+0x2fe2 = 0x404008 -&gt; 0x00007fb83a7f32e0</code>로 나타난다.</p>
+    <p>여기서 <code>0x00007fb83a7f32e0</code>는 <code>link_map</code> 구조체의 주소다. <code>link_map</code>은 <code>.got.plt</code> 영역의 일부다.</p>
+
+    <h3>link_map structure</h3>
+    <p><a href="https://codebrowser.dev/glibc/glibc/elf/link.h.html#84">CODEBROWSER:link.h</a>에 따르면, <code>link_map</code> 구조체는 다음과같이 정의된다.</p>
+    <pre><code>struct link_map
+  {
+    /* These first few members are part of the protocol with the debugger.
+       This is the same format used in SVR4.  */
+    ElfW(Addr) l_addr;		/* Difference between the address in the ELF
+				   file and the addresses in memory.  */
+    char *l_name;		/* Absolute file name object was found in.  */
+    ElfW(Dyn) *l_ld;		/* Dynamic section of the shared object.  */
+    struct link_map *l_next, *l_prev; /* Chain of loaded objects.  */
+  };</code></pre>
+    <p>실제로 <code>0x00007fb83a7f32e0</code>를 gdb로 확인해보면, 40byte를 차지하는 <code>link_map</code>영역의 값을 확인해 볼 수 있다. 여기서 <code>l_ld : 0x0000000000403e20</code>는 <code>.dynamic</code> 영역의 주소다.</p>
+    <pre><code>{.got.plt section}::{link_map}
+===============================================================
+0x7fb83a7f32e0: 0x0000000000000000	// l_addr
+0x7fb83a7f32e8: 0x00007fb83a7f3888	// l_name
+0x7fb83a7f32f0: 0x0000000000403e20	// l_ld	-&gt; {.dynamic section}
+0x7fb83a7f32f8: 0x00007fb83a7f3890	// l_next
+0x7fb83a7f3300: 0x0000000000000000	// l_prev</code></pre>
+
+    <p><code>link_map</code>의 연장선인 <code>dynamic</code>영역도 마찬가지로, gdb로 살펴볼 수 있다. 여기에 나타나는 것은 <code>Elf64_Dyn</code> 구조체들이다.</p>
+    <pre><code>{.link_map}::{.dynamic section}
+===============================================================
+{Elf64 Dyn} structs
+0x403e20:       0x0000000000000001      0x0000000000000018
+0x403e30:       0x000000000000000c      0x0000000000401000
+0x403e40:       0x000000000000000d      0x0000000000401164
+0x403e50:       0x0000000000000019      0x0000000000403e10
+0x403e60:       0x000000000000001b      0x0000000000000008
+0x403e70:       0x000000000000001a      0x0000000000403e18
+0x403e80:       0x000000000000001c      0x0000000000000008
+0x403e90:       0x000000006ffffef5      0x00000000004003b0
+0x403ea0:       0x0000000000000005      0x0000000000400430	&lt;&lt;&lt; d_tag, d_ptr	 : DT_STRTAB : d_un = d_ptr
+0x403eb0:       0x0000000000000006      0x00000000004003d0
+0x403ec0:       0x000000000000000a      0x0000000000000048
+0x403ed0:       0x000000000000000b      0x0000000000000018</code></pre>
+
+    <p><code>Elf64_Dyn</code> 구조체의 정의 역시 <em>CodeBrowser</em>에서 찾아 볼 수 있다.</p>
+    <pre><code>typedef struct
+{
+  Elf64_Sxword	d_tag;			/* Dynamic entry type */
+  union
+    {
+      Elf64_Xword d_val;		/* Integer value */
+      Elf64_Addr d_ptr;			/* Address value */
+    } d_un;
+} Elf64_Dyn;</code></pre>
+    <p>이 구조체가 갖는 d_tag와 d_val, d_ptr에 따라 이 구조체의 의미가 결정된다. 예를들어, <code>0x403ea0</code>의 <code>0x5</code>와 <code>0x403ea8</code>의 <code>0x400430</code>은 <code>DT_STRTAB</code>구조체의 <code>d_val</code>, <code>d_ptr</code>에 대응된다. gdb를 통해 <code>d_ptr</code>의 내용을 들여다보자.</p>
+
+    <pre><code>{.link_map}::{.dynamic section}::{DT_STRTAB}::{.dynstr section}
+===============================================================
+0x400430: 0x5f6362696c5f5f00
+0x400438: 0x616d5f7472617473
+0x400440: 0x0073747570006e69
+0x400448: 0x2e6f732e6362696c
+0x400450: 0x5f4342494c470036
+0x400458: 0x4c4700352e322e32
+0x400460: 0x34332e325f434249
+0x400468: 0x5f6e6f6d675f5f00
+0x400470: 0x005f5f7472617473
+    '__libc_start_main'
+    'puts'
+    'libc.so.6'
+    'GLIBC_2.2.5'
+    'GLIBC_2.34'
+    '__gmon_start__'</code></pre>
+    <p><code>DT_STRTAB</code>구조체의 <code>d_ptr</code>을 타고 들어오면, <code>.dynstr</code> 영역이 나타난다. 이 영역에는 바이너리가 사용하는 심볼들의 문자열이 저장되어있다. 이번 코드에서는 <code>puts()</code>함수만 사용했기 때문에 다른 특별한 함수는 보이지 않는다.</p>
+
+    <h2>_dl_runtime_resolve_xsavec 함수로 이동</h2>
+    <p><code>link_map</code>을 push하고 나서 가장 먼저오는 중요한 이벤트는 <code>_dl_runtime_resolve_xsavec</code>함수로의 이동이다. 여기서 <code>0x404010</code>주소가 등장하는데, 이는 <code>.got</code>영역의 일부다.</p>
+    <pre><code>0x401026	bnd jmp qword ptr [rip + 0x2fe3]   &lt;_dl_runtime_resolve_xsavec&gt;
+// $rip+7+0x2fe3 = 0x404010 -&gt; 0x00007fb83a7cdd30</code></pre>
+
+    <p>자세하게는, <code>0x404010</code>는 <code>.got.plt+0x10</code>이다. shell에서 <code>readelf</code>를 통해 다음과 같이 확인 가능하다.</p>
+    <pre><code>readelf -S got | grep -A2 got // .got 영역 확인 용도
+    [23] .got              PROGBITS         0000000000403ff0	# .got section 시작 주소
+    [24] .got.plt          PROGBITS         0000000000404000	# .got.plt section 시작주소
+        # .got.plt[0]에는 .dynamic 영역의 주소가 저장됨
+        # .got.plt[1]에는 link_map의 시작주소가 저장됨.
+        # .got.plt[2]에는 symbol resolution 함수인 _dl_runtime_resolve()의 주소를 저장함.</code></pre>
+
+    <p>실제로 이 영역들을 확인해보면 아래와 같다. 또한, <code>0x404018</code>부터는 <code>got</code>테이블의 시작으로, 여기에 resolve 이후 함수의 실제 주소가 저장된다.</p>
+    <pre><code>{.got}======================
+0x403ff0: 0x00007fb83a5b2dc0 &lt;__libc_start_main_impl&gt; -&gt; 0x89495741fa1e0ff3
+0x403ff8: 0x0000000000000000
+{.got.plt}=================
+0x404000: 0x0000000000403e20	// &amp; .dynamic section
+0x404008: 0x00007fb83a7f32e0	// &amp; link_map
+0x404010: 0x00007fb83a7cdd30	// &amp; _dl_runtime_resolve_xsavec
+
+0x404018: 0x0000000000401030 &lt;puts@got.plt&gt;	// GOT TABLE entry : 함수 호출 전에는 PLT+7의 주소. 이후 함수 호출에는 함수의 실제 주소가 저장되는 부분. //reloc_offset 순서와 일치함
+0x404020: 0x0000000000000000
+0x404028: 0x0000000000000000
+0x404030 &lt;completed.0&gt;: 0x0000000000000000</code></pre>
+
+    <p><code>_dl_runtime_resolve_xsavec()</code>함수로의 이동 후, 동작을 분석해보자.</p>
+    <pre><code>{puts()}::{_dl_runtime_resolve_xsavec()}
+0x7fb83a7cdda1 &lt;_dl_runtime_resolve_xsavec+113&gt;	mov rsi, qword ptr [rbx + 0x10]
+    | $rbx+0x10 = 0x7ffcdbf0aed0 : 0x0		//reloc_offset
+0x7fb83a7cdda5 &lt;_dl_runtime_resolve_xsavec+117&gt;    mov rdi, qword ptr [rbx + 8]
+	| $rbx+0x8 = 0x7ffcdbf0aec8 : 0x00007fb83a7f32e0	//link_map 구조체 주소
+0x7fb83a7cdda9 &lt;_dl_runtime_resolve_xsavec+121&gt;    call _dl_fixup &lt;_dl_fixup&gt;
+	// _dl_fixup(&amp;link_map, reloc_offset)형태로 호출</code></pre>
+    <ol>
+      <li><code>rsi</code>에 <code>reloc_offset</code>을 저장한다.</li>
+      <li><code>rdi</code>에 <code>link_map</code>의 주소를 저장한다.</li>
+      <li><code>_dl_fixup(&amp;link_map, reloc_offset)</code>을 호출한다.</li>
+    </ol>
+    <p>실제로 <code>_dl_fixup</code>에서 해당 함수의 실제 주소를 찾고, GOT테이블에 덮어씌우는 작업을 한다.</p>
+
+    <h2>_dl_fixup(&amp;link_map, reloc_offset) 호출</h2>
+    <p>이제 <code>_dl_fixup</code>함수를 분석해보자.</p>
+    <pre><code>{puts()}::{_dl_runtime_resolve_xsavec()}::{_dl_fixup()}
+======================================================
+0x7fb83a7cae9e &lt;_dl_fixup+46&gt;    mov    rdx, qword ptr [rbp + 0x68]
+	| $rbp+0x68 = 0x7fb83a7f3348 : 0x0000000000403ea0		// dynamic section의 d_tag : DT_STRTAB
+0x7fb83a7caea8 &lt;_dl_fixup+56&gt;    mov    rdi, qword ptr [rdx + 8]
+	| $rdx+8 = 0x403ea8 : 0x0000000000400430	// DT_STRTAB의 d_ptr -&gt; dynstr section의 주소
+...
+0x7fb83a7caeb3 &lt;_dl_fixup+67&gt;    mov    rdx, qword ptr [rdx + 8]
+	| $rdx+8 = 0x403f28 : 0x00000000004004e0	// .rela.plt section의 주소</code></pre>
+    <ol>
+      <li><code>rdx</code>에 <code>dynamic</code>영역의 <code>DT_STRTAB</code>의 <code>d_tag</code>의 주소(<code>0x0000000000403ea0</code>)를 저장한다.</li>
+      <li><code>rdi</code>에 <code>DT_STRTAB</code>의 <code>d_ptr</code>(<code>0x0000000000400430</code>)을 저장한다. 이는 <code>dynstr</code>영역의 주소를 가리키는것을 복기하자.</li>
+      <li><code>rdx</code>에 <code>.rela.plt</code> 영역의 주소(<code>0x00000000004004e0</code>)를 저장한다. 이는 <code>puts()</code>함수의 <code>Elf64_Rela</code>구조체의 주소다.</li>
+    </ol>
+
+    <p><code>.rela.plt</code>의 주소 역시 shell에서 <code>readelf</code>로 받아올 수 있다. 확인해보면, <code>00000000004004e0</code>가 시작점임을 알 수 있고, 이것이 <code>rdx</code>에 저장된 것이다.</p>
+    <pre><code>readelf -S got | grep -A1 rela.plt
+			[11] .rela.plt	RELA		00000000004004e0 // .rela.plt 의 주소 (Elf64_Rela struct 참고)</code></pre>
+
+    <p>여기에 저장되는 <code>Elf64_Rela</code>라는 구조체가 있는데, 다음과 같은 구조를 갖는다.</p>
+    <pre><code>typedef struct
+{
+  Elf64_Addr	r_offset;		/* Address */
+  Elf64_Xword	r_info;			/* Relocation type and symbol index */
+  Elf64_Sxword	r_addend;		/* Addend */
+} Elf64_Rela;</code></pre>
+
+    <p>실제로 확인해보면 다음과 같다.</p>
+    <pre><code>{.rela.plt}::{Elf64_Rela structure}
+====================================
+0x4004e0: 0x0000000000404018	// r_offset = reloc_offset
+0x4004e8: 0x0000000200000007	// r_info
+0x4004f0: 0x0000000000000000	// r_addend</code></pre>
+
+    <p>만약 사용한 함수가 여러개라서, <code>reloc_offset</code>이 0x0가 아닌경우, 해당 offset만큼 3곱하고, 8바이트씩 더 곱해서 그에 맞는 <code>Elf64_Rela</code> 구조체를 가리키게 만든다.</p>
+    <p>이를 assembly코드와 같이 한줄한줄 따라가보면서 이해해보자.</p>
+    <pre><code>{puts()}::{_dl_runtime_resolve_xsavec()}::{_dl_fixup()}
+========================================================
+0x7fb83a7caea2 &lt;_dl_fixup+50&gt;    mov    ebx, esi				// esi는 _dl_fixup 호출 당시 rsi의 하위 4바이트 이므로, reloc_offset에 해당함. rbx의 상위 비트에 값이 있더라도, ebx에 값을 쓰면 상위 바이트는 자동으로 0으로 설정됨.
+0x7fb83a7caea4 &lt;_dl_fixup+52&gt;    lea    rcx, [rbx + rbx*2]			// rbx=0이므로 rcx=&gt;0 여기서 rbx는 reloc_offset. 이후 rcx는 reloc_offset*3을 의미함
+0x7fb83a7caea8 &lt;_dl_fixup+56&gt;    mov    rdi, qword ptr [rdx + 8]
+0x7fb83a7caeac &lt;_dl_fixup+60&gt;    mov    rdx, qword ptr [rbp + 0xf8]	// rbp는 &amp;link_map, 0xf8은 248바이트이므로, rdx=&gt;6개의 link_map 끝부분을 의미함
+0x7fb83a7caeb3 &lt;_dl_fixup+67&gt;    mov    rdx, qword ptr [rdx + 8]	// rdx에 Elf64_Rela 구조체 주소 저장 (rdx+8은 GOT table 시작부분. 즉, 이후 rdx는 got테이블을 가리킴)
+0x7fb83a7caeb7 &lt;_dl_fixup+71&gt;    add    rdi, r9				// rdi =&gt; 0x400430 (0x400430 + 0x0)
+0x7fb83a7caeba &lt;_dl_fixup+74&gt;    lea    rsi, [rdx + rcx*8]			// rsi =&gt; 0x4004e0 (rdx는 got table, rcx는 reloc_offset*3 이므로 rsi는 함수 호출 당시 전달했던 offset번째의 Elf64_Rela 구조체를 가리킴)
+0x7fb83a7caebe &lt;_dl_fixup+78&gt;    add    rsi, r9
+0x7fb83a7caec1 &lt;_dl_fixup+81&gt;    mov    r8, qword ptr [rsi + 8]		// r8에는 puts() 함수의 Elf64_Rela의 r_info가 저장됨
+                                                // puts()의 r_info는 0x0000000200000007인데, 이는 symbol table index와 relocation type 정보를 담고있다.
+0x7fb83a7caec5 &lt;_dl_fixup+85&gt;    mov    r12, qword ptr [rsi]		// r12도 Elf64_Rela 객체 포인팅
+0x7fb83a7caec8 &lt;_dl_fixup+88&gt;     mov    rdx, r8				// rdx는 r8의 값 : puts()의 r_info가 저장됨
+0x7fb83a7caecb &lt;_dl_fixup+91&gt;     add    r12, rax				// r12=&gt;0x404018 (0x404018 + 0x0)
+...
+0x7fb83a7caed9 &lt;_dl_fixup+105&gt;    lea    rdx, [r10 + rdx*8]          RDX =&gt; 0x400400 ◂— 0x1200000013 //r_info 상위바이트인 0x2로 어떤 주소를 구함</code></pre>
+
+    <h2>_dl_lookup_symbol_x 함수 호출</h2>
+    <p>이후 <code>_dl_lookup_symbol_x</code>함수를 호출하는데, 이 함수가 갖는 내용이 너무 많으니 Call Stack으로 축약해서 그의 동작 결과만 알고가자.</p>
+    <pre><code>{puts()}::{_dl_runtime_resolve_xsavec()}::{_dl_fixup()}
+========================================================
+0x7fb83a7caf6c &lt;_dl_fixup+252&gt;    call   _dl_lookup_symbol_x         &lt;_dl_lookup_symbol_x&gt;
+        rdi: 0x400443 ◂— 0x62696c0073747570 /* 'puts' */		//함수명 "puts"의 주소 in dynstr section
+        rsi: 0x7fb83a7f32e0 ◂— 0						//link_map 구조체의 주소
+        rdx: 0x7ffcdbf0ab00 —▸ 0x400400 ◂— 0x1200000013	//아까 r_info 상위바이트로 구한 주소를 저장하는 인자
+        rcx: 0x7fb83a7f3650 —▸ 0x7fb83a7f35a0 —▸ 0x7fb83a7b6690 —▸ 0x7fb83a7f32e0 ◂— 0
+        r8: 0x7fb83a7b66f8 —▸ 0x400452 ◂— 'GLIBC_2.2.5'
+        r9: 1
+        arg[6]: 1
+        arg[7]: 0
+        ============== Call Stack 축약 ================
+        _dl_lookup_symbol_x() -&gt; do_lookup_x() -&gt; _dl_name_match_p()
+        //이 과정에서 라이브러리의 실제 주소를 rax로 리턴하고, puts()함수의 실제 offset을 stack을 통해 리턴함.</code></pre>
+
+    <h2>_dl_fixup 함수로 복귀</h2>
+    <p><code>_dl_lookup_symbol_x</code>함수 실행 후 획득한 라이브러리의 실제 주소와 <code>puts()</code>함수의 실제 offset을 통해 <code>got</code>를 수정하는 작업을 살펴보자.</p>
+    <pre><code>{puts()}::{_dl_runtime_resolve_xsavec()}::{_dl_fixup()}
+========================================================
+0x7fb83a7cafa3 &lt;_dl_fixup+307&gt;    mov    rax, qword ptr [r13]         RAX, [0x7fb83a7b6160] =&gt; 0x7fb83a589000 ◂— 0x3010102464c457f	//rax는 라이브러리 함수를 가리킴
+    0x7fb83a589000 : 0x03010102464c457f = "\177ELF\002\001\001\003" &lt;- ELF파일 시그니처
+0x7fb83a7cafa7 &lt;_dl_fixup+311&gt;    add    rax, qword ptr [rdx + 8]     RAX =&gt; 0x7fb83a609e50 (puts) (0x7fb83a589000 + 0x80e50)	// rdx+8에는 어떤 offset 0x80e50이 있다. 라이브러리에 offset을 더했더니 puts()의 진짜 주소가 구해졌다!
+0x7fb83a7cafab &lt;_dl_fixup+315&gt;    mov    qword ptr [rsp + 8], rax     [0x7ffcdbf0ab08] =&gt; 0x7fb83a609e50 (puts) ◂— endbr64
+//해당 시점에 r12 레지스터에 GOT테이블의 주소, 0x404018이 들어있음
+...
+0x7fb83a7cafeb &lt;_dl_fixup+379&gt;    mov    qword ptr [r12], rax               [puts@got[plt]] =&gt; 0x7fb83a609e50 (puts) ◂— endbr64	//여기서 [r12]에 rax를 저장함으로써, puts()함수의 주소를 GOT테이블에 덮어씌움!!
+//이후 0x404018에는 0x00007fb83a609e50 (puts)가 들어가있음</code></pre>
+
+    <h2>_dl_runtime_resolve_xsavec 함수로 복귀</h2>
+    <p><code>_dl_fixup()</code>함수를 실행하고 나서 <code>_dl_runtime_resolve_xsavec</code>함수로 돌아와서 <code>puts()</code>를 실행한다.</p>
+    <pre><code>{puts()}::{_dl_runtime_resolve_xsavec()}
+========================================
+0x7fb83a7cddae &lt;_dl_runtime_resolve_xsavec+126&gt;    mov    r11, rax		//r11에 puts()의 실제 주소가 담김
+...
+0x7fb83a7cddea &lt;_dl_runtime_resolve_xsavec+186&gt;    jmp    r11			//puts() 실행!</code></pre>
+
+    <h2>main 함수로 복귀</h2>
+    <p>마지막으로 <code>_dl_runtime_resolve_xsavec</code>함수에서 빠져나와서 <code>main</code>함수 흐름으로 돌아온다.</p>
+    <pre><code>{main}
+========================================
+0x40114d &lt;main+23&gt;    lea    rax, [rip + 0xecd]					//이후 main함수에 컴백</code></pre>
+
+    <h2>정리: Lazy Binding과 Low-Latency</h2>
+    <p>
+      이 거창한 과정을 거쳐서, GOT에 <code>puts()</code>함수의 실제 주소인 <code>0x00007fb83a609e50</code>를 저장하고 실행했다. 두 번째 <code>puts()</code> 호출부터는 <code>_dl_fixup</code>을 다시 타지 않고 GOT에 캐싱된 주소로 바로 점프한다.
+    </p>
+    <p>
+      이렇게 함수가 실제로 처음 호출될 때 주소를 찾는 방식을 lazy binding이라고 한다. 링크된 라이브러리가 엄청 많은 프로그램에서는 안 쓰는 함수까지 시작할 때 다 resolve하지 않아도 되니까 프로세스 startup 시간이 줄어드는 장점이 있다. 대신 트레이드오프도 분명하다. 어떤 함수든 첫 호출 시점에는 위에서 본 <code>_dl_runtime_resolve</code> &rarr; <code>_dl_fixup</code> &rarr; <code>_dl_lookup_symbol_x</code> 경로를 통째로 타야 해서 예상치 못한 latency spike가 생길 수 있다.
+    </p>
+    <p>
+      그래서 low-latency가 중요한 시스템이나 서버처럼 실행 중 첫 호출 지연을 피하고 싶을 때는 아예 시작 시점에 심볼을 전부 resolve해두는 쪽을 선택한다. 실행할 때 환경변수로 <code>LD_BIND_NOW=1</code>을 넘기거나, 빌드 시 Full RELRO 옵션을 주면 로드 타임에 비용은 더 치르되, 런타임 오버헤드를 줄일 수 있다.
+    </p>
+  </article>
+
+</body>
+</html>
