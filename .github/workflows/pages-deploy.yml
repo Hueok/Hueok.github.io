@@ -30,7 +30,7 @@ jobs:
       - name: Stage static site
         run: |
           mkdir -p _site
-          cp index.html profile.jpg .nojekyll _site/
+          cp index.html profile.jpg style.css .nojekyll _site/
           cp -r logs _site/
           rm -f _site/logs/post-template.html
 
